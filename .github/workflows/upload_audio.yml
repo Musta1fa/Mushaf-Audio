@@ -1,46 +1,59 @@
-name: Upload Quran Audio to Release
+name: Batch Upload Quran Audio (32k)
 
 on:
   workflow_dispatch:
     inputs:
-      url:
-        description: 'Source audio URL'
+      edition:
+        description: 'Edition to upload (husary_murattal or husary_qasr)'
         required: true
-        default: 'https://server13.mp3quran.net/hssrs/002.mp3'
-      output_name:
-        description: 'Output filename in Release'
-        required: true
-        default: 'husary_002.mp3'
+        default: 'husary_qasr'
       bitrate:
-        description: 'Audio bitrate (e.g. 64k)'
+        description: 'Audio bitrate'
         required: true
-        default: '64k'
-      tag:
-        description: 'Release tag'
-        required: true
-        default: 'v1.0'
+        default: '32k'
 
 permissions:
   contents: write
 
 jobs:
-  process-and-upload:
+  batch-upload:
     runs-on: ubuntu-latest
     steps:
       - name: Install ffmpeg
         run: sudo apt-get update && sudo apt-get install -y ffmpeg
 
-      - name: Download & transcode to ${{ inputs.bitrate }}
+      - name: Download & transcode 114 surahs to ${{ inputs.bitrate }}
         run: |
-          mkdir -p out
-          curl -fL --retry 3 "${{ inputs.url }}" -o input_audio
-          ffmpeg -y -i input_audio -vn -ac 1 -ar 44100 -b:a "${{ inputs.bitrate }}" "out/${{ inputs.output_name }}"
+          mkdir -p raw out
+          if [ "${{ inputs.edition }}" = "husary_qasr" ]; then
+            BASE_URL="https://download.quranicaudio.com/quran/mahmood_khaleel_al-husaree_iza3a"
+            PREFIX="husary_qasr"
+          else
+            BASE_URL="https://cdn.mp3quran.net/audio/mahmoud-husary/r1"
+            PREFIX="husary_murattal"
+          fi
 
-      - name: Ensure Release exists & upload asset
+          seq -w 1 114 | xargs -P 6 -I {} bash -c '
+            n="{}"
+            curl -fsSL --retry 3 "'"$BASE_URL"'/${n}.mp3" -o "raw/${n}.mp3"
+            ffmpeg -nostdin -y -loglevel error -i "raw/${n}.mp3" -vn -ac 1 -ar 22050 -b:a "'"${{ inputs.bitrate }}"'" "out/'"$PREFIX"'_${n}.mp3"
+            rm -f "raw/${n}.mp3"
+            echo "Done ${n}"
+          '
+          ls -lh out | head -n 15
+
+      - name: Create Release & upload all 114 surahs
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "${{ inputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "${{ inputs.tag }}" --repo "${{ github.repository }}" --title "Mushaf Audio (${{ inputs.tag }})" --notes "Quran audio files transcoded to ${{ inputs.bitrate }}."
+          if [ "${{ inputs.edition }}" = "husary_qasr" ]; then
+            TAG="husary-qasr-32k"
+            TITLE="الشيخ محمود خليل الحصري - قصر المنفصل (32kbps)"
+          else
+            TAG="husary-murattal-32k"
+            TITLE="الشيخ محمود خليل الحصري - المصحف المرتل (32kbps)"
           fi
-          gh release upload "${{ inputs.tag }}" "out/${{ inputs.output_name }}" --repo "${{ github.repository }}" --clobber
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "$TITLE" --notes "114 Surahs transcoded to ${{ inputs.bitrate }}."
+          fi
+          gh release upload "$TAG" out/*.mp3 --repo "${{ github.repository }}" --clobber
