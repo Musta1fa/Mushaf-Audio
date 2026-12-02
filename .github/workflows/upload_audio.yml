@@ -1,16 +1,16 @@
-name: Batch Upload Quran Audio (32k)
+name: Batch Upload Quran Audio
 
 on:
   workflow_dispatch:
     inputs:
       edition:
-        description: 'Edition to upload (husary_murattal or husary_qasr)'
+        description: 'husary_qasr | husary_murattal | rifat'
         required: true
-        default: 'husary_qasr'
+        default: 'rifat'
       bitrate:
-        description: 'Audio bitrate'
+        description: 'Audio bitrate (32k or 64k)'
         required: true
-        default: '32k'
+        default: '64k'
 
 permissions:
   contents: write
@@ -19,34 +19,71 @@ jobs:
   batch-upload:
     runs-on: ubuntu-latest
     steps:
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Install tools
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg jq python3
 
-      - name: Download & transcode 114 surahs to ${{ inputs.bitrate }}
+      - name: Download & transcode
         run: |
           mkdir -p raw out
-          if [ "${{ inputs.edition }}" = "husary_qasr" ]; then
-            BASE_URL="https://download.quranicaudio.com/quran/mahmood_khaleel_al-husaree_iza3a"
-            PREFIX="husary_qasr"
+          EDITION="${{ inputs.edition }}"
+          BITRATE="${{ inputs.bitrate }}"
+
+          if [ "$EDITION" = "rifat" ]; then
+            python3 - << 'PYEOF'
+          import urllib.request, urllib.parse, json, subprocess, concurrent.futures, os
+
+          meta = json.loads(urllib.request.urlopen('https://archive.org/metadata/quran-by-mohammad-ref3at-high-quality--cairosound-quran-86part').read().decode('utf-8'))
+          mp3s = sorted([f for f in meta.get('files', []) if f.get('name', '').lower().endswith('.mp3') and f.get('source') == 'original'], key=lambda x: x['name'])
+
+          manifest = []
+          for idx, f in enumerate(mp3s, 1):
+              out_name = f"rifat_{idx:03d}.mp3"
+              manifest.append({'num': idx, 'sourceFile': f['name'], 'releaseFile': out_name, 'title': f.get('title', f['name'])})
+
+          with open('out/rifat_manifest.json', 'w', encoding='utf-8') as mf:
+              json.dump(manifest, mf, ensure_ascii=False, indent=2)
+
+          def process(item):
+              n = item['num']
+              src_name = item['sourceFile']
+              out_name = item['releaseFile']
+              url = 'https://archive.org/download/quran-by-mohammad-ref3at-high-quality--cairosound-quran-86part/' + urllib.parse.quote(src_name)
+              raw_path = f'raw/{n:03d}.mp3'
+              out_path = f'out/{out_name}'
+              subprocess.run(['curl', '-fsSL', '--retry', '3', url, '-o', raw_path], check=True)
+              subprocess.run(['ffmpeg', '-nostdin', '-y', '-loglevel', 'error', '-i', raw_path, '-vn', '-ac', '1', '-ar', '44100', '-b:a', os.environ['BITRATE'], out_path], check=True)
+              os.remove(raw_path)
+              print(f'Done {n:03d}: {out_name}')
+
+          os.environ['BITRATE'] = '${{ inputs.bitrate }}'
+          with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+              list(ex.map(process, manifest))
+          PYEOF
           else
-            BASE_URL="https://cdn.mp3quran.net/audio/mahmoud-husary/r1"
-            PREFIX="husary_murattal"
+            if [ "$EDITION" = "husary_qasr" ]; then
+              BASE_URL="https://download.quranicaudio.com/quran/mahmood_khaleel_al-husaree_iza3a"
+              PREFIX="husary_qasr"
+            else
+              BASE_URL="https://cdn.mp3quran.net/audio/mahmoud-husary/r1"
+              PREFIX="husary_murattal"
+            fi
+            seq -w 1 114 | xargs -P 6 -I {} bash -c '
+              n="{}"
+              curl -fsSL --retry 3 "'"$BASE_URL"'/${n}.mp3" -o "raw/${n}.mp3"
+              ffmpeg -nostdin -y -loglevel error -i "raw/${n}.mp3" -vn -ac 1 -ar 22050 -b:a "'"$BITRATE"'" "out/'"$PREFIX"'_${n}.mp3"
+              rm -f "raw/${n}.mp3"
+            '
           fi
 
-          seq -w 1 114 | xargs -P 6 -I {} bash -c '
-            n="{}"
-            curl -fsSL --retry 3 "'"$BASE_URL"'/${n}.mp3" -o "raw/${n}.mp3"
-            ffmpeg -nostdin -y -loglevel error -i "raw/${n}.mp3" -vn -ac 1 -ar 22050 -b:a "'"${{ inputs.bitrate }}"'" "out/'"$PREFIX"'_${n}.mp3"
-            rm -f "raw/${n}.mp3"
-            echo "Done ${n}"
-          '
-          ls -lh out | head -n 15
-
-      - name: Create Release & upload all 114 surahs
+      - name: Create Release & upload files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [ "${{ inputs.edition }}" = "husary_qasr" ]; then
+          EDITION="${{ inputs.edition }}"
+          if [ "$EDITION" = "rifat" ]; then
+            TAG="rifat-64k"
+            TITLE="الشيخ محمد رفعت - 86 تسجيلاً نادراً (64kbps)"
+          elif [ "$EDITION" = "husary_qasr" ]; then
             TAG="husary-qasr-32k"
             TITLE="الشيخ محمود خليل الحصري - قصر المنفصل (32kbps)"
           else
@@ -54,6 +91,6 @@ jobs:
             TITLE="الشيخ محمود خليل الحصري - المصحف المرتل (32kbps)"
           fi
           if ! gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release create "$TAG" --repo "${{ github.repository }}" --title "$TITLE" --notes "114 Surahs transcoded to ${{ inputs.bitrate }}."
+            gh release create "$TAG" --repo "${{ github.repository }}" --title "$TITLE" --notes "Transcoded to ${{ inputs.bitrate }}."
           fi
-          gh release upload "$TAG" out/*.mp3 --repo "${{ github.repository }}" --clobber
+          gh release upload "$TAG" out/* --repo "${{ github.repository }}" --clobber
