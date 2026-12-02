@@ -1,0 +1,46 @@
+name: Upload Quran Audio to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'Source audio URL'
+        required: true
+        default: 'https://server13.mp3quran.net/hssrs/002.mp3'
+      output_name:
+        description: 'Output filename in Release'
+        required: true
+        default: 'husary_002.mp3'
+      bitrate:
+        description: 'Audio bitrate (e.g. 64k)'
+        required: true
+        default: '64k'
+      tag:
+        description: 'Release tag'
+        required: true
+        default: 'v1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  process-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Download & transcode to ${{ inputs.bitrate }}
+        run: |
+          mkdir -p out
+          curl -fL --retry 3 "${{ inputs.url }}" -o input_audio
+          ffmpeg -y -i input_audio -vn -ac 1 -ar 44100 -b:a "${{ inputs.bitrate }}" "out/${{ inputs.output_name }}"
+
+      - name: Ensure Release exists & upload asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "${{ inputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "${{ inputs.tag }}" --repo "${{ github.repository }}" --title "Mushaf Audio (${{ inputs.tag }})" --notes "Quran audio files transcoded to ${{ inputs.bitrate }}."
+          fi
+          gh release upload "${{ inputs.tag }}" "out/${{ inputs.output_name }}" --repo "${{ github.repository }}" --clobber
